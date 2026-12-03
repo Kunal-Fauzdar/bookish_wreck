@@ -15,6 +15,13 @@ type RenderedPage = HTMLCanvasElement & { cssW: number; cssH: number };
 const BIND = 14;
 const NARROW_BREAKPOINT = 820;
 const MAX_CACHED_PAGES = 14;
+const MAX_CACHED_PAGES_ZOOMED = 6;
+/** Longest side of a rendered page bitmap, so deep zoom doesn't exhaust memory. */
+const MAX_CANVAS_SIDE = 3200;
+
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 3;
+export type LayoutPreference = "auto" | "single";
 
 /**
  * Renders a PDF as a bound book and animates page turns.
@@ -24,6 +31,12 @@ const MAX_CACHED_PAGES = 14;
 export class FlipBook {
   page = 1;
   mode: "spread" | "single" = "spread";
+  /** 1 = pages fit the desk; larger values enlarge them and the desk scrolls. */
+  zoom = 1;
+  /** "single" shows one page at a time even on wide screens. */
+  layout: LayoutPreference = "auto";
+  /** True when the desk is too narrow for a two-page spread. */
+  narrow = false;
 
   private doc: PDFDocumentProxy | null = null;
   private busy = false;
@@ -102,6 +115,20 @@ export class FlipBook {
     for (const slot of [this.els.left, this.els.right]) {
       slot.classList.toggle("is-reading", n !== null && slot.dataset.page === String(n));
     }
+  }
+
+  /** Re-renders the pages at a new zoom level (sharp, not a blurry CSS scale). */
+  async setZoom(z: number): Promise<void> {
+    const next = Math.round(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)) * 100) / 100;
+    if (next === this.zoom) return;
+    this.zoom = next;
+    await this.relayout();
+  }
+
+  async setLayout(layout: LayoutPreference): Promise<void> {
+    if (layout === this.layout) return;
+    this.layout = layout;
+    await this.relayout();
   }
 
   async goTo(n: number, source: TurnSource = "jump"): Promise<void> {
@@ -202,18 +229,18 @@ export class FlipBook {
     if (before.mode === this.mode && before.w === this.pageW && before.h === this.pageH) return;
     this.cache.clear();
     const normalized = this.normalize(this.page);
-    const moved = normalized !== this.page;
     this.page = normalized;
     await this.locked(() => this.show());
-    if (moved) this.onChange(this.page, "layout");
+    this.onChange(this.page, "layout");
   }
 
   private computeLayout(): void {
     const rect = this.els.desk.getBoundingClientRect();
-    this.mode = rect.width < NARROW_BREAKPOINT ? "single" : "spread";
+    this.narrow = rect.width < NARROW_BREAKPOINT;
+    this.mode = this.narrow || this.layout === "single" ? "single" : "spread";
     const cols = this.mode === "spread" ? 2 : 1;
-    const sideRoom = this.mode === "spread" ? 200 : 24;
-    const verticalRoom = this.mode === "spread" ? 72 : 96;
+    const sideRoom = this.narrow ? 24 : 200;
+    const verticalRoom = this.narrow ? 96 : 84;
     const availW = Math.max(120, rect.width - sideRoom - BIND * 2);
     const availH = Math.max(160, rect.height - verticalRoom - BIND * 2);
     let w = Math.floor(availW / cols);
@@ -222,11 +249,17 @@ export class FlipBook {
       h = Math.floor(availH);
       w = Math.floor(h / this.aspect);
     }
-    this.pageW = w;
-    this.pageH = h;
-    this.els.book.style.setProperty("--page-w", `${w}px`);
-    this.els.book.style.setProperty("--page-h", `${h}px`);
-    this.els.book.classList.toggle("single", this.mode === "single");
+    this.pageW = Math.floor(w * this.zoom);
+    this.pageH = Math.floor(h * this.zoom);
+  }
+
+  /** Size changes are applied only once the new pages are rendered, so nothing jumps meanwhile. */
+  private applyLayout(): void {
+    const { book } = this.els;
+    book.style.setProperty("--page-w", `${this.pageW}px`);
+    book.style.setProperty("--page-h", `${this.pageH}px`);
+    book.classList.toggle("single", this.mode === "single");
+    book.classList.toggle("zoomed", this.zoom > 1);
   }
 
   private async show(): Promise<void> {
@@ -234,11 +267,13 @@ export class FlipBook {
     if (this.mode === "spread") {
       const [a, b] = await Promise.all([this.node(p), this.node(p + 1)]);
       if (!this.doc || p !== this.page) return;
+      this.applyLayout();
       this.fill(this.els.left, a, p);
       this.fill(this.els.right, b, p + 1);
     } else {
       const a = await this.node(p);
       if (!this.doc || p !== this.page) return;
+      this.applyLayout();
       this.fill(this.els.left, null, 0);
       this.fill(this.els.right, a, p);
     }
@@ -260,18 +295,21 @@ export class FlipBook {
       const base = page.getViewport({ scale: 1 });
       const fit = Math.min(pageW / base.width, pageH / base.height);
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const viewport = page.getViewport({ scale: fit * dpr });
+      const longest = Math.max(base.width, base.height);
+      const scale = Math.min(fit * dpr, MAX_CANVAS_SIDE / longest);
+      const viewport = page.getViewport({ scale });
       const canvas = document.createElement("canvas") as RenderedPage;
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
       await page.render({ canvas, viewport }).promise;
-      canvas.cssW = viewport.width / dpr;
-      canvas.cssH = viewport.height / dpr;
+      canvas.cssW = base.width * fit;
+      canvas.cssH = base.height * fit;
       return canvas;
     })();
     job.catch(() => this.cache.delete(n));
     this.cache.set(n, job);
-    while (this.cache.size > MAX_CACHED_PAGES) {
+    const limit = this.zoom > 1.5 ? MAX_CACHED_PAGES_ZOOMED : MAX_CACHED_PAGES;
+    while (this.cache.size > limit) {
       this.cache.delete(this.cache.keys().next().value as number);
     }
     return job;

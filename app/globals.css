@@ -774,6 +774,50 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.view-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  font-family: var(--font-body);
+  font-size: 1.25rem;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--gilt-light);
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(217, 184, 102, 0.45);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.tool-btn span {
+  font-family: var(--font-fell);
+  font-size: 0.95rem;
+  font-weight: 400;
+}
+.tool-btn:not(:disabled):hover {
+  background: rgba(217, 184, 102, 0.16);
+}
+.tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.tool-btn[aria-pressed="true"] {
+  background: rgba(217, 184, 102, 0.22);
+}
+.tool-btn.zoom-level {
+  min-width: 58px;
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+}
 .page-jump {
   display: flex;
   align-items: center;
@@ -831,10 +875,43 @@ code {
     radial-gradient(ellipse at 50% 30%, #7b2626, #3a0c0c);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7), inset 0 0 0 2px rgba(217, 184, 102, 0.35), 0 30px 60px rgba(0, 0, 0, 0.65),
     0 10px 18px rgba(0, 0, 0, 0.45);
+  flex-shrink: 0;
+  margin: auto; /* centres when it fits, scrolls from the edge when zoomed */
   touch-action: pan-y;
   user-select: none;
   -webkit-user-select: none;
   cursor: pointer;
+}
+.book.zoomed {
+  touch-action: pan-x pan-y;
+  cursor: grab;
+}
+.desk-scroll.dragging,
+.desk-scroll.dragging .book {
+  cursor: grabbing;
+}
+
+/* the book sits in its own scroll area so it can be zoomed beyond the desk */
+.desk-scroll {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(217, 184, 102, 0.6) rgba(0, 0, 0, 0.25);
+}
+.desk-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.desk-scroll::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.25);
+}
+.desk-scroll::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #e3c06b, #9b7029);
+  border-radius: 6px;
+  border: 2px solid rgba(0, 0, 0, 0.3);
 }
 
 .page,
@@ -1187,9 +1264,17 @@ code {
   .turn.next {
     right: 22px;
   }
-  .desk {
-    align-items: flex-start;
+  .desk-scroll {
     padding-top: 22px;
+  }
+  .desk-scroll .book {
+    margin: 0 auto auto;
+  }
+}
+
+@media (max-width: 1100px) {
+  .hide-md {
+    display: none;
   }
 }
 
@@ -1220,6 +1305,14 @@ code {
   }
   .reader-title {
     font-size: 1.05rem;
+  }
+  .tool-btn {
+    min-width: 30px;
+    height: 30px;
+    padding: 0 6px;
+  }
+  .tool-btn.zoom-level {
+    min-width: 48px;
   }
   .narrator-bar {
     padding: 10px 12px;
