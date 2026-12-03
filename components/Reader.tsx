@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type PointerEvent } from "react";
 import { downloadPdf, getBook, saveProgress, type Book } from "@/lib/books";
-import { FlipBook, type TurnSource } from "@/lib/flipbook";
+import { FlipBook, MAX_ZOOM, MIN_ZOOM, type LayoutPreference, type TurnSource } from "@/lib/flipbook";
 import { Narrator, rankVoices, speechSupported, type NarratorState } from "@/lib/narrator";
 import { closePdf, extractPageText, openPdf, type PDFDocumentProxy } from "@/lib/pdf";
 import { toast } from "@/lib/toast";
@@ -11,6 +11,14 @@ import Loading from "./Loading";
 
 const VOICE_KEY = "reading-room:voice";
 const RATE_KEY = "reading-room:rate";
+const ZOOM_KEY = "reading-room:zoom";
+const LAYOUT_KEY = "reading-room:layout";
+const ZOOM_STEPS = [1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+
+function nextZoomStep(current: number, dir: 1 | -1): number {
+  if (dir > 0) return ZOOM_STEPS.find((z) => z > current + 0.001) ?? MAX_ZOOM;
+  return [...ZOOM_STEPS].reverse().find((z) => z < current - 0.001) ?? MIN_ZOOM;
+}
 
 function readPref(key: string): string | null {
   try {
@@ -29,12 +37,14 @@ function writePref(key: string, value: string) {
 
 export default function Reader({ bookId }: { bookId: string }) {
   const deskRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const bookRef = useRef<HTMLDivElement>(null);
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
   const flipRef = useRef<FlipBook | null>(null);
   const narratorRef = useRef<Narrator | null>(null);
-  const pointerStart = useRef<{ x: number; y: number } | null>(null);
+  const pointerStart = useRef<{ x: number; y: number; scrollX: number; scrollY: number; mouse: boolean } | null>(null);
+  const [dragging, setDragging] = useState(false);
 
   const [book, setBook] = useState<Book | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -45,6 +55,10 @@ export default function Reader({ bookId }: { bookId: string }) {
   const [canPrev, setCanPrev] = useState(false);
   const [canNext, setCanNext] = useState(false);
   const [pageInput, setPageInput] = useState("1");
+  const [zoom, setZoomState] = useState(1);
+  const [layout, setLayoutState] = useState<LayoutPreference>("auto");
+  const [narrow, setNarrow] = useState(false);
+  const zoomRef = useRef(1);
 
   const [narr, setNarr] = useState<{ state: NarratorState; status: string }>({ state: "idle", status: "" });
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -97,16 +111,25 @@ export default function Reader({ bookId }: { bookId: string }) {
         setPage(p);
         setPageInput(String(p));
         setMode(fb.mode);
+        setNarrow(fb.narrow);
         setCanPrev(fb.canTurn(-1));
         setCanNext(fb.canTurn(1));
         queueSave(b.id, p);
         if (source === "user" || source === "jump") narratorRef.current?.onManualTurn();
+        // When zoomed in, a new page starts at its top-left corner, where reading begins.
+        if (source !== "layout" && fb.zoom > 1) scrollRef.current?.scrollTo({ top: 0, left: 0 });
       };
 
       const fb = new FlipBook(
         { desk: deskRef.current!, book: bookRef.current!, left: leftRef.current!, right: rightRef.current! },
         onChange,
       );
+      const savedZoom = Number(readPref(ZOOM_KEY));
+      if (savedZoom >= MIN_ZOOM && savedZoom <= MAX_ZOOM) fb.zoom = savedZoom;
+      if (readPref(LAYOUT_KEY) === "single") fb.layout = "single";
+      zoomRef.current = fb.zoom;
+      setZoomState(fb.zoom);
+      setLayoutState(fb.layout);
       flipRef.current = fb;
       setTotal(pdf.numPages);
 
@@ -186,29 +209,120 @@ export default function Reader({ bookId }: { bookId: string }) {
     void flipRef.current?.flip(dir, "user");
   }, []);
 
+  // ───── zoom & layout ─────
+  const applyZoom = useCallback(async (target: number) => {
+    const fb = flipRef.current;
+    const s = scrollRef.current;
+    if (!fb || !s) return;
+    const z = Math.round(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, target)) * 100) / 100;
+    const prev = zoomRef.current;
+    zoomRef.current = z;
+    setZoomState(z);
+    if (z === prev) return;
+    writePref(ZOOM_KEY, String(z));
+    // Remember which part of the page is in view so zooming keeps it in place.
+    const cx = (s.scrollLeft + s.clientWidth / 2) / Math.max(1, s.scrollWidth);
+    const cy = (s.scrollTop + s.clientHeight / 2) / Math.max(1, s.scrollHeight);
+    await fb.setZoom(z);
+    if (zoomRef.current !== z) return; // a newer zoom request took over
+    if (prev <= 1) {
+      // Zooming in from "fit": start at the top of the (left-hand) page, where reading begins.
+      s.scrollTo({ top: 0, left: fb.mode === "spread" ? 0 : (s.scrollWidth - s.clientWidth) / 2 });
+    } else {
+      s.scrollLeft = cx * s.scrollWidth - s.clientWidth / 2;
+      s.scrollTop = cy * s.scrollHeight - s.clientHeight / 2;
+    }
+  }, []);
+
+  const stepZoom = useCallback((dir: 1 | -1) => void applyZoom(nextZoomStep(zoomRef.current, dir)), [applyZoom]);
+
+  async function toggleLayout() {
+    const fb = flipRef.current;
+    if (!fb) return;
+    const next: LayoutPreference = layout === "single" ? "auto" : "single";
+    setLayoutState(next);
+    writePref(LAYOUT_KEY, next);
+    await fb.setLayout(next);
+  }
+
+  // Ctrl + scroll wheel / trackpad pinch zooms the book rather than the whole page.
+  useEffect(() => {
+    const s = scrollRef.current;
+    if (!s) return;
+    let pending = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey || !flipRef.current) return;
+      e.preventDefault();
+      if (!timer) pending = zoomRef.current;
+      pending = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, pending * Math.exp(-e.deltaY * 0.004)));
+      setZoomState(Math.round(pending * 100) / 100);
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void applyZoom(pending);
+      }, 160);
+    };
+    s.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      s.removeEventListener("wheel", onWheel);
+      clearTimeout(timer);
+    };
+  }, [applyZoom]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (t && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return; // leave browser shortcuts alone
       if (e.key === "ArrowRight" || e.key === "PageDown") {
         e.preventDefault();
         turn(1);
       } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
         e.preventDefault();
         turn(-1);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        stepZoom(1);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        stepZoom(-1);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        void applyZoom(1);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [turn]);
+  }, [turn, stepZoom, applyZoom]);
 
   function onPointerDown(e: PointerEvent<HTMLDivElement>) {
-    pointerStart.current = { x: e.clientX, y: e.clientY };
+    const s = scrollRef.current;
+    pointerStart.current = {
+      x: e.clientX,
+      y: e.clientY,
+      scrollX: s?.scrollLeft ?? 0,
+      scrollY: s?.scrollTop ?? 0,
+      mouse: e.pointerType === "mouse",
+    };
+  }
+  function onPointerMove(e: PointerEvent<HTMLDivElement>) {
+    const start = pointerStart.current;
+    const s = scrollRef.current;
+    // Zoomed in: drag with the mouse to move around the page (touch screens pan natively).
+    if (!start || !start.mouse || !s || zoomRef.current <= 1 || !(e.buttons & 1)) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (!dragging && Math.abs(dx) + Math.abs(dy) > 4) setDragging(true);
+    s.scrollLeft = start.scrollX - dx;
+    s.scrollTop = start.scrollY - dy;
   }
   function onPointerUp(e: PointerEvent<HTMLDivElement>) {
     const start = pointerStart.current;
     pointerStart.current = null;
+    setDragging(false);
     if (!start || !bookRef.current) return;
+    if (zoomRef.current > 1) return; // while zoomed, taps and drags move around the page; use the buttons or arrow keys to turn
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
     if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
@@ -245,6 +359,60 @@ export default function Reader({ bookId }: { bookId: string }) {
           <span aria-hidden="true">←</span> <span className="hide-sm">Return to the </span>Shelves
         </Link>
         <h2 className="reader-title">{book?.title ?? ""}</h2>
+        <div className="view-tools" role="group" aria-label="Page size">
+          {!narrow && (
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={toggleLayout}
+              disabled={!ready}
+              aria-pressed={layout === "single"}
+              title={layout === "single" ? "Show two pages side by side" : "Show one large page at a time"}
+            >
+              <svg viewBox="0 0 24 18" width="22" height="16" aria-hidden="true">
+                {layout === "single" ? (
+                  <>
+                    <rect x="1" y="1" width="10" height="16" rx="1" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                    <rect x="13" y="1" width="10" height="16" rx="1" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                  </>
+                ) : (
+                  <rect x="6" y="1" width="12" height="16" rx="1" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                )}
+              </svg>
+              <span className="hide-md">{layout === "single" ? "Two pages" : "One page"}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="tool-btn"
+            onClick={() => stepZoom(-1)}
+            disabled={!ready || zoom <= MIN_ZOOM}
+            aria-label="Zoom out"
+            title="Zoom out ( − )"
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="tool-btn zoom-level"
+            onClick={() => void applyZoom(1)}
+            disabled={!ready}
+            aria-label={`Zoom ${Math.round(zoom * 100)} percent. Reset to fit`}
+            title="Reset to fit ( 0 )"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            className="tool-btn"
+            onClick={() => stepZoom(1)}
+            disabled={!ready || zoom >= MAX_ZOOM}
+            aria-label="Zoom in"
+            title="Zoom in ( + )"
+          >
+            +
+          </button>
+        </div>
         <form className="page-jump" onSubmit={jump}>
           <label htmlFor="page-input" className="hide-sm">
             {pageLabel} ·
@@ -269,10 +437,23 @@ export default function Reader({ bookId }: { bookId: string }) {
       </div>
 
       <div className="desk" ref={deskRef}>
-        <div className="book" ref={bookRef} onPointerDown={onPointerDown} onPointerUp={onPointerUp} hidden={!ready}>
-          <div className="page left" ref={leftRef} />
-          <div className="page right" ref={rightRef} />
-          <div className="ribbon" aria-hidden="true" />
+        <div className={`desk-scroll${dragging ? " dragging" : ""}`} ref={scrollRef}>
+          <div
+            className="book"
+            ref={bookRef}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={() => {
+              pointerStart.current = null;
+              setDragging(false);
+            }}
+            hidden={!ready}
+          >
+            <div className="page left" ref={leftRef} />
+            <div className="page right" ref={rightRef} />
+            <div className="ribbon" aria-hidden="true" />
+          </div>
         </div>
         {ready && (
           <>
